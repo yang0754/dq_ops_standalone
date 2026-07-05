@@ -386,10 +386,8 @@ aclnnStatus GetDynamicQuantResultByL0Api(
     const aclTensor* x = nullptr;
     const aclTensor* smoothScales = nullptr;
     const aclTensor* groupIndex = nullptr;
-    const aclTensor* outputTensor = nullptr;
     const aclTensor* y = nullptr;
     aclTensor* scale = nullptr;
-    aclTensor* offset = nullptr;
     ret = InputsContiguous(dynamicQuantParams.x, x, "x", uniqueExecutor.get());
     CHECK_RET(ret == ACLNN_SUCCESS, ret);
     ret = InputsContiguous(dynamicQuantParams.smoothScales, smoothScales, "smooth_scales", uniqueExecutor.get());
@@ -401,7 +399,6 @@ aclnnStatus GetDynamicQuantResultByL0Api(
     auto dstType = static_cast<int32_t>(dynamicQuantParams.y->GetDataType());
     auto dynamicQuantResult = l0op::DynamicQuant(x, smoothScales, groupIndex, dstType, uniqueExecutor.get());
     y = std::get<0>(dynamicQuantResult);
-    outputTensor = std::get<0>(dynamicQuantResult);
     scale = std::get<1>(dynamicQuantResult);
     CHECK_RET(y != nullptr && scale != nullptr, ACLNN_ERR_INNER_NULLPTR);
 
