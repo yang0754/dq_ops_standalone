@@ -12,9 +12,6 @@
  * \brief
  */
 #include "dynamic_quant_tiling.h"
-#include "dynamic_quant_tiling_310P.h"
-#include "dynamic_quant_tiling_310P.h"
-#include "dynamic_quant_tiling_arch35.h"
 
 #include "register/op_impl_registry.h"
 #include "log/log.h"
@@ -77,8 +74,6 @@ constexpr int64_t TILING_KEY_HALF = 1;
 constexpr int64_t TILING_KEY_DB_BF16 = 2;
 constexpr int64_t TILING_KEY_DB_HALF = 3;
 constexpr int64_t TILING_KEY_LARGE_SHAPE = 6;
-constexpr int64_t TILING_KEY_MOE = 7;
-constexpr int64_t TILING_KEY_MOE_LARGE_SHAPE = 8;
 constexpr int64_t TILING_KEY_MULTI_ROW = 10;
 constexpr int64_t TILING_KEY_SPECIAL_LAST_DIM = 100;
 constexpr uint32_t MAX_ROW_LEN_SPECIAL = 16384;
@@ -155,32 +150,25 @@ private:
 
 void DynamicQuantTiling::SetTilingKey(gert::TilingContext* context, ge::DataType dataType, bool useDb)
 {
-    if (groupNum > 0U) {
-        if (innerLoopTimes > 0U) {
-            context->SetTilingKey(TILING_KEY_MOE_LARGE_SHAPE);
-        } else {
-            context->SetTilingKey(TILING_KEY_MOE);
-        }
-    } else {
-        if (innerLoopTimes > 0U) {
-            context->SetTilingKey(TILING_KEY_LARGE_SHAPE);
-            return;
-        }
-        if (useDb) {
-            if (dataType == ge::DT_BF16) {
-                context->SetTilingKey(TILING_KEY_DB_BF16);
-                return;
-            }
-            context->SetTilingKey(TILING_KEY_DB_HALF);
-            return;
-        }
-
-        if (dataType == ge::DT_BF16) {
-            context->SetTilingKey(TILING_KEY_BF16);
-            return;
-        }
-        context->SetTilingKey(TILING_KEY_HALF);
+    // MoE paths removed from this branch (no group_index support needed).
+    if (innerLoopTimes > 0U) {
+        context->SetTilingKey(TILING_KEY_LARGE_SHAPE);
+        return;
     }
+    if (useDb) {
+        if (dataType == ge::DT_BF16) {
+            context->SetTilingKey(TILING_KEY_DB_BF16);
+            return;
+        }
+        context->SetTilingKey(TILING_KEY_DB_HALF);
+        return;
+    }
+
+    if (dataType == ge::DT_BF16) {
+        context->SetTilingKey(TILING_KEY_BF16);
+        return;
+    }
+    context->SetTilingKey(TILING_KEY_HALF);
 }
 
 ge::graphStatus DynamicQuantTiling::CheckOpDim(
@@ -209,15 +197,6 @@ ge::graphStatus DynamicQuantTiling::CheckOpInputShape(const gert::TilingContext*
         return ge::GRAPH_FAILED;
     }
     int64_t xDimLast = xShape->GetStorageShape().GetDim(xDimNum - 1);
-
-    if (yDtype == ge::DT_INT4) {
-        OP_CHECK_IF(
-            (xDimLast % EVEN_FACTOR),
-            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(context->GetNodeName(), "x",
-                    Ops::Base::ToString(xShape->GetStorageShape()),
-                    "When the yDtype is DT_INT4, the tail axis of x must be an even number"),
-            return ge::GRAPH_FAILED);
-    }
 
     auto smoothShape = context->GetOptionalInputShape(SMOOTH_INDEX);
     if (smoothShape != nullptr) {
@@ -318,8 +297,8 @@ ge::graphStatus DynamicQuantTiling::CheckOutputDtype(const gert::TilingContext* 
     auto yDesc = context->GetOutputDesc(Y_INDEX);
     OP_CHECK_NULL_WITH_CONTEXT(context, yDesc);
     yDtype = yDesc->GetDataType();
-    if (yDtype != ge::DataType::DT_INT8 && yDtype != ge::DataType::DT_INT4) {
-        OP_LOGE_FOR_INVALID_DTYPE(context->GetNodeName(), "y", ge::TypeUtils::DataTypeToSerialString(static_cast<ge::DataType>(yDtype)), "DT_INT8, DT_INT4");
+    if (yDtype != ge::DataType::DT_INT8) {
+        OP_LOGE_FOR_INVALID_DTYPE(context->GetNodeName(), "y", ge::TypeUtils::DataTypeToSerialString(static_cast<ge::DataType>(yDtype)), "DT_INT8");
         return ge::GRAPH_FAILED;
     }
 
@@ -741,30 +720,9 @@ static ge::graphStatus TilingForDynamicQuant(gert::TilingContext* context)
     if (CheckTilingContext(context) == ge::GRAPH_FAILED) {
         return ge::GRAPH_FAILED;
     }
-    ge::graphStatus ret = ge::GRAPH_FAILED;
-    if (IsRegbaseSocVersion(context)) {
-        static thread_local DynamicQuantRegbaseTiling tilingRegbase;
-        ret = tilingRegbase.RunFusionKernelTiling(context);
-        return ret;
-    }
-    auto platformInfo = context->GetPlatformInfo();
-    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
-    switch (ascendcPlatform.GetCurNpuArch()) {
-        case NpuArch::DAV_2201:
-        case NpuArch::DAV_3003:
-        case NpuArch::DAV_3113:
-            static thread_local DynamicQuantTiling tiling;
-            ret = tiling.RunFusionKernelTiling(context);
-            return ret;
-        case NpuArch::DAV_1001:
-        case NpuArch::DAV_2002:
-            static thread_local DynamicQuantTiling310P tiling310P;
-            ret = tiling310P.RunFusionKernelTiling(context);
-            return ret;
-        default:
-            OP_LOGE(context, "DynamicQuan only supports Atlas 800I A2/A3 or  Atlas 300I Duo.");
-            return ge::GRAPH_FAILED;
-    }
+    // ascend910b only: use DynamicQuantTiling directly.
+    static thread_local DynamicQuantTiling tiling;
+    return tiling.RunFusionKernelTiling(context);
 }
 
 static ge::graphStatus TilingPrepareForDynamicQuant(gert::TilingParseContext* context)
@@ -788,9 +746,6 @@ static ge::graphStatus TilingPrepareForDynamicQuant(gert::TilingParseContext* co
 }
 
 IMPL_OP_OPTILING(DynamicQuant)
-    .Tiling(TilingForDynamicQuant)
-    .TilingParse<DynamicQuantCompileInfo>(TilingPrepareForDynamicQuant);
-IMPL_OP_OPTILING(DynamicQuantV2)
     .Tiling(TilingForDynamicQuant)
     .TilingParse<DynamicQuantCompileInfo>(TilingPrepareForDynamicQuant);
 } // namespace optiling

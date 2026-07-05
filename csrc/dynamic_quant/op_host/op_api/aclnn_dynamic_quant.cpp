@@ -8,16 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
 */
 #include "aclnn_dynamic_quant.h"
-// NOTE: dynamic_quant_v2 is a separate operator in ops-nn.
-// For standalone builds, a stub is provided that returns nullptr.
-// The V2 path is only triggered on Ascend950 (regbase) or non-symmetric mode.
-#include "dynamic_quant_v2_stub.h"
-#include "aclnn_dynamic_quant_v3.h"
-#include "aclnn_dynamic_quant_v4.h"
 #include "dynamic_quant.h"
-// NOTE: aclnn_dynamic_quant_v2 is from a separate operator in ops-nn.
-// V2/V3/V4 ACLNN functions are declared in their respective headers.
-// Basic DynamicQuant uses only aclnn_dynamic_quant.h
 #include "level0/fault_injection.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
@@ -406,55 +397,13 @@ aclnnStatus GetDynamicQuantResultByL0Api(
     ret = InputsContiguous(dynamicQuantParams.groupIndex, groupIndex, "group_index", uniqueExecutor.get());
     CHECK_RET(ret == ACLNN_SUCCESS, ret);
 
-    // 输出dtype的int32是int4伪装，实际需要按照int4计算
-    auto yDtype = dynamicQuantParams.y->GetDataType();
-    if (yDtype == op::DataType::DT_INT32) {
-        yDtype = op::DataType::DT_INT4;
-        OP_LOGD("op dynamicquant real output is int4.");
-    }
-
-    if (Ops::NN::AclnnUtil::IsRegbase()) {
-        // DynamicQuantV2 consolidates and remains backward compatible with DynamicQuant in socVersion ASCEND950
-        auto dynamicQuantV2Result = l0op::DynamicQuantV2(
-            x, smoothScales, groupIndex, yDtype, dynamicQuantParams.isSymmetrical, dynamicQuantParams.quantMode,
-            dynamicQuantParams.dstTypeMax, uniqueExecutor.get());
-        y = std::get<0>(dynamicQuantV2Result);
-        outputTensor = std::get<0>(dynamicQuantV2Result);
-        scale = std::get<1>(dynamicQuantV2Result);
-        offset = std::get<2>(dynamicQuantV2Result); // 2 is offset index
-        CHECK_RET(y != nullptr && scale != nullptr && offset != nullptr, ACLNN_ERR_INNER_NULLPTR);
-        if (dynamicQuantParams.offset) {
-            auto viewCopyOffsetResult = l0op::ViewCopy(offset, dynamicQuantParams.offset, uniqueExecutor.get());
-            CHECK_RET(viewCopyOffsetResult != nullptr, ACLNN_ERR_INNER_NULLPTR);
-        }
-    } else {
-        bool isSymmetrical = dynamicQuantParams.offset == nullptr ? true : false;
-        if (isSymmetrical) {
-            auto dynamicQuantResult = l0op::DynamicQuant(x, smoothScales, groupIndex, yDtype, uniqueExecutor.get());
-            y = std::get<0>(dynamicQuantResult);
-            outputTensor = std::get<0>(dynamicQuantResult);
-            scale = std::get<1>(dynamicQuantResult);
-            CHECK_RET(y != nullptr && scale != nullptr, ACLNN_ERR_INNER_NULLPTR);
-        } else {
-            auto dynamicQuantV2Result =
-                l0op::DynamicQuantV2(x, smoothScales, groupIndex, yDtype, false, "pertoken", 0.0, uniqueExecutor.get());
-            y = std::get<0>(dynamicQuantV2Result);
-            outputTensor = std::get<0>(dynamicQuantV2Result);
-            scale = std::get<1>(dynamicQuantV2Result);
-            offset = std::get<2>(dynamicQuantV2Result); // 2 is offset index
-            CHECK_RET(y != nullptr && scale != nullptr && offset != nullptr, ACLNN_ERR_INNER_NULLPTR);
-            auto viewCopyOffsetResult = l0op::ViewCopy(offset, dynamicQuantParams.offset, uniqueExecutor.get());
-            CHECK_RET(viewCopyOffsetResult != nullptr, ACLNN_ERR_INNER_NULLPTR);
-        }
-    }
-
-    // 针对pta调用方式，由于pta不支持int4，故当输出是int4时，pta那边会将dstType转换成DT_INT32
-    if (dynamicQuantParams.y->GetDataType() == op::DataType::DT_INT32) {
-        OP_LOGD("DynamicQuantParams.dstType is DT_INT32");
-        // 如果输出是Int4，需要转成Int32，8个Int4输出拼成1个Int32
-        ret = Int42Int32PackedTensor(outputTensor, y, uniqueExecutor.get());
-        CHECK_RET(ret == ACLNN_SUCCESS, ret);
-    }
+    // Symmetric pertoken quantization only (FP16/BF16 -> INT8 on ascend910b).
+    auto dstType = static_cast<int32_t>(dynamicQuantParams.y->GetDataType());
+    auto dynamicQuantResult = l0op::DynamicQuant(x, smoothScales, groupIndex, dstType, uniqueExecutor.get());
+    y = std::get<0>(dynamicQuantResult);
+    outputTensor = std::get<0>(dynamicQuantResult);
+    scale = std::get<1>(dynamicQuantResult);
+    CHECK_RET(y != nullptr && scale != nullptr, ACLNN_ERR_INNER_NULLPTR);
 
     // 如果出参out是非连续Tensor，需要把计算完的连续Tensor转非连续
     auto viewCopyYResult = l0op::ViewCopy(y, dynamicQuantParams.y, uniqueExecutor.get());
@@ -482,90 +431,6 @@ aclnnStatus aclnnDynamicQuantGetWorkspaceSize(
 aclnnStatus aclnnDynamicQuant(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnDynamicQuant);
-    auto ret = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
-    if (ret != ACLNN_SUCCESS) {
-        OP_LOGE(ACLNN_ERR_INNER, "This is an error in DynamicQuant launch aicore");
-        return ACLNN_ERR_INNER;
-    }
-    return ACLNN_SUCCESS;
-}
-
-aclnnStatus aclnnDynamicQuantV2GetWorkspaceSize(
-    const aclTensor* x, const aclTensor* smoothScalesOptional, const aclTensor* groupIndexOptional, int64_t dstType,
-    const aclTensor* yOut, const aclTensor* scaleOut, const aclTensor* offsetOut, uint64_t* workspaceSize,
-    aclOpExecutor** executor)
-{
-    L2_DFX_PHASE_1(
-        aclnnDynamicQuantV2, DFX_IN(x, smoothScalesOptional, groupIndexOptional, dstType),
-        DFX_OUT(yOut, scaleOut, offsetOut));
-
-    bool isSymmetrical = (offsetOut == nullptr);
-    const char* quantMode = "pertoken";
-    DynamicQuantParams dynamicQuantParams{
-        x, smoothScalesOptional, groupIndexOptional, dstType, isSymmetrical, quantMode, 0.0, yOut, scaleOut, offsetOut};
-    return GetDynamicQuantResultByL0Api(dynamicQuantParams, workspaceSize, executor);
-}
-
-aclnnStatus aclnnDynamicQuantV2(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
-{
-    L2_DFX_PHASE_2(aclnnDynamicQuantV2);
-    auto ret = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
-    if (ret != ACLNN_SUCCESS) {
-        OP_LOGE(ACLNN_ERR_INNER, "This is an error in DynamicQuant launch aicore");
-        return ACLNN_ERR_INNER;
-    }
-    return ACLNN_SUCCESS;
-}
-
-aclnnStatus aclnnDynamicQuantV3GetWorkspaceSize(
-    const aclTensor* x, const aclTensor* smoothScalesOptional, const aclTensor* groupIndexOptional, int64_t dstType,
-    bool isSymmetrical, const char* quantMode, const aclTensor* yOut, const aclTensor* scaleOut,
-    const aclTensor* offsetOut, uint64_t* workspaceSize, aclOpExecutor** executor)
-{
-    L2_DFX_PHASE_1(
-        aclnnDynamicQuantV3, DFX_IN(x, smoothScalesOptional, groupIndexOptional, dstType, isSymmetrical, quantMode),
-        DFX_OUT(yOut, scaleOut, offsetOut));
-    if (!Ops::NN::AclnnUtil::IsRegbase()) {
-        OP_LOGE(ACLNN_ERR_INNER, "aclnnDynamicQuantV3 only support socVersion Ascend950");
-        return ACLNN_ERR_INNER;
-    }
-    DynamicQuantParams dynamicQuantParams{
-        x, smoothScalesOptional, groupIndexOptional, dstType, isSymmetrical, quantMode, 0.0, yOut, scaleOut, offsetOut};
-    return GetDynamicQuantResultByL0Api(dynamicQuantParams, workspaceSize, executor);
-}
-
-aclnnStatus aclnnDynamicQuantV3(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
-{
-    L2_DFX_PHASE_2(aclnnDynamicQuantV3);
-    auto ret = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
-    if (ret != ACLNN_SUCCESS) {
-        OP_LOGE(ACLNN_ERR_INNER, "This is an error in DynamicQuant launch aicore");
-        return ACLNN_ERR_INNER;
-    }
-    return ACLNN_SUCCESS;
-}
-
-aclnnStatus aclnnDynamicQuantV4GetWorkspaceSize(
-    const aclTensor* x, const aclTensor* smoothScalesOptional, const aclTensor* groupIndexOptional, int64_t dstType,
-    bool isSymmetrical, const char* quantMode, float dstTypeMax, const aclTensor* yOut, const aclTensor* scaleOut,
-    const aclTensor* offsetOut, uint64_t* workspaceSize, aclOpExecutor** executor)
-{
-    L2_DFX_PHASE_1(
-        aclnnDynamicQuantV4, DFX_IN(x, smoothScalesOptional, groupIndexOptional, dstType, isSymmetrical, quantMode),
-        DFX_OUT(yOut, scaleOut, offsetOut));
-    if (!Ops::NN::AclnnUtil::IsRegbase()) {
-        OP_LOGE(ACLNN_ERR_INNER, "aclnnDynamicQuantV4 only support socVersion Ascend950");
-        return ACLNN_ERR_INNER;
-    }
-    DynamicQuantParams dynamicQuantParams{
-        x, smoothScalesOptional, groupIndexOptional, dstType, isSymmetrical, quantMode,
-        dstTypeMax, yOut, scaleOut, offsetOut};
-    return GetDynamicQuantResultByL0Api(dynamicQuantParams, workspaceSize, executor);
-}
-
-aclnnStatus aclnnDynamicQuantV4(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
-{
-    L2_DFX_PHASE_2(aclnnDynamicQuantV4);
     auto ret = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_INNER, "This is an error in DynamicQuant launch aicore");
