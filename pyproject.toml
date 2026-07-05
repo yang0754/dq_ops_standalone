@@ -1,0 +1,15 @@
+[build-system]
+requires = [
+    "setuptools>=64",
+    "cmake>=3.26",
+    "pybind11>=2.10",
+    "torch==2.10.0",
+    "torch-npu==2.10.0",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dq_ops"
+version = "0.1.0"
+description = "Standalone DynamicQuant operator for Ascend NPU"
+requires-python = ">=3.10"
